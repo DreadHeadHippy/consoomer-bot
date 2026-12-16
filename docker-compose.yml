@@ -10,6 +10,10 @@ services:
     volumes:
       # Holds the channel/role IDs saved by /setup across rebuilds
       - consoomer_bot_data:/app/data
+      # Release notes dropped by the Consoomer release workflow as <tag>.md
+      - ./inbox:/app/inbox
+      # Release notes dropped by the Consoomer release workflow as <tag>.md
+      - ./inbox:/app/inbox
 
 volumes:
   consoomer_bot_data:

@@ -1,5 +1,7 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
 
 os.environ.update(DISCORD_TOKEN="x", GUILD_ID="1")
 
@@ -35,29 +37,50 @@ class TrimTest(unittest.TestCase):
         self.assertEqual(releases.trim_body(None), "")
 
 
-class PlanTest(unittest.TestCase):
-    def test_first_run_records_without_posting(self):
-        post, newest = releases.plan_releases([rel(3), rel(2), rel(1)], None, False)
-        self.assertEqual((post, newest), ([], 3))
+class TagTest(unittest.TestCase):
+    def test_tags(self):
+        self.assertEqual(releases.tag_of(Path("v0.11.0.md")), "v0.11.0")
+        self.assertEqual(releases.tag_of(Path("v1.0.0-beta.1.md")), "v1.0.0-beta.1")
+        self.assertIsNone(releases.tag_of(Path("bad tag.md")))
+        self.assertIsNone(releases.tag_of(Path(".md")))
 
-    def test_first_run_no_releases(self):
-        self.assertEqual(releases.plan_releases([], None, False), ([], 0))
 
-    def test_posts_new_oldest_first(self):
-        post, newest = releases.plan_releases([rel(5), rel(4), rel(3)], 3, False)
-        self.assertEqual([r["id"] for r in post], [4, 5])
-        self.assertEqual(newest, 5)
+class InboxTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
 
-    def test_prereleases_skipped_but_seen(self):
-        post, newest = releases.plan_releases([rel(5, prerelease=True), rel(4)], 3, False)
-        self.assertEqual([r["id"] for r in post], [4])
-        self.assertEqual(newest, 5)
-        post, _ = releases.plan_releases([rel(5, prerelease=True)], 3, True)
-        self.assertEqual([r["id"] for r in post], [5])
+    def tearDown(self):
+        self.tmp.cleanup()
 
-    def test_drafts_ignored(self):
-        post, newest = releases.plan_releases([rel(9, draft=True)], 3, True)
-        self.assertEqual((post, newest), ([], 3))
+    def write(self, name, mtime):
+        p = self.dir / name
+        p.write_text("notes")
+        os.utime(p, (mtime, mtime))
+        return p
+
+    def test_oldest_first_and_only_md(self):
+        self.write("v2.md", 2000)
+        self.write("v1.md", 1000)
+        self.write("notes.txt", 500)
+        self.write("v3.md.tmp", 500)
+        (self.dir / "done").mkdir()
+        got = [p.name for p in releases.pending_files(self.dir, now=10_000)]
+        self.assertEqual(got, ["v1.md", "v2.md"])
+
+    def test_skips_files_still_being_written(self):
+        self.write("v1.md", 9999)
+        self.assertEqual(releases.pending_files(self.dir, now=10_000), [])
+
+    def test_archive_moves_to_done_and_never_overwrites(self):
+        p = self.write("v1.md", 1000)
+        releases.archive(p)
+        self.assertFalse(p.exists())
+        self.assertTrue((self.dir / "done" / "v1.md").exists())
+        p = self.write("v1.md", 1000)  # same tag dropped again
+        releases.archive(p)
+        self.assertEqual(len(list((self.dir / "done").iterdir())), 2)
+        self.assertEqual(releases.pending_files(self.dir, now=10_000), [])
 
 
 class SummaryTest(unittest.TestCase):

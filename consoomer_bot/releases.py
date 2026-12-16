@@ -1,13 +1,14 @@
-"""Announce GitHub releases and auto-close the suggestions/bugs they mention.
+"""Announce releases dropped as <tag>.md files into RELEASE_INBOX, and auto-close what they mention.
 
-Every 10 minutes the bot polls the repo's releases (read-only token in GITHUB_TOKEN). New
-releases are posted to the announcements channel; S-<n> / B-<n> tokens in the release notes
-mark suggestions Shipped and bugs Fixed. The first run only records the latest release.
+Every 30 seconds the bot looks for new *.md files (file name = release tag, content = that
+version's changelog section), posts each to the announcements channel, moves it to done/, then
+marks suggestions mentioned as S-<n> Shipped and bugs mentioned as B-<n> Fixed.
 """
 import logging
 import re
+import time
+from pathlib import Path
 
-import aiohttp
 import discord
 from discord.ext import commands, tasks
 
@@ -17,6 +18,8 @@ log = logging.getLogger(__name__)
 
 REF_RE = re.compile(r"(?<![\w-])([SB])-(\d+)\b")
 BODY_LIMIT = 4000
+SETTLE_SECONDS = 5
+TAG_RE = re.compile(r"[\w][\w.+-]{0,49}")
 
 
 def extract_refs(body: str) -> tuple[list[int], list[int]]:
@@ -34,18 +37,34 @@ def trim_body(body: str | None, limit: int = BODY_LIMIT) -> str:
     return body[: limit - 1].rstrip() + "\N{HORIZONTAL ELLIPSIS}"
 
 
-def plan_releases(releases: list[dict], last_id: int | None, include_prereleases: bool):
-    """Decide what to post. Returns (releases to announce oldest-first, new last-seen ID).
+def tag_of(path: Path) -> str | None:
+    """Release tag from a file name (v0.11.0.md -> v0.11.0), or None if it is not a sane tag."""
+    return path.stem if TAG_RE.fullmatch(path.stem) else None
 
-    last_id None means first run: record the newest release as seen and announce nothing.
-    """
-    visible = [r for r in releases if not r.get("draft")]
-    newest = max([r["id"] for r in visible] + [last_id or 0])
-    if last_id is None:
-        return [], newest
-    fresh = [r for r in visible if r["id"] > last_id and (include_prereleases or not r.get("prerelease"))]
-    fresh.sort(key=lambda r: r["id"])
-    return fresh, newest
+
+def pending_files(inbox: Path, now: float | None = None) -> list[Path]:
+    """Release note files ready to post, oldest first. Files touched in the last few seconds are
+    skipped so a half-written file is never posted (writers should write .tmp, then rename)."""
+    now = time.time() if now is None else now
+    ready = []
+    for f in inbox.glob("*.md"):
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        if f.is_file() and now - st.st_mtime >= SETTLE_SECONDS:
+            ready.append((st.st_mtime, f.name, f))
+    return [f for _, _, f in sorted(ready)]
+
+
+def archive(path: Path) -> Path:
+    """Move a posted file to done/ so it is never posted twice."""
+    done = path.parent / "done"
+    done.mkdir(exist_ok=True)
+    target = done / path.name
+    if target.exists():
+        target = done / f"{path.stem}.{int(time.time())}{path.suffix}"
+    return path.replace(target)
 
 
 def format_summary(version: str, shipped: list[int], fixed: list[int]) -> str:
@@ -57,96 +76,65 @@ def format_summary(version: str, shipped: list[int], fixed: list[int]) -> str:
     return "\n".join(parts)
 
 
-def build_release_embed(rel: dict) -> discord.Embed:
-    embed = discord.Embed(
-        title=(rel.get("name") or rel["tag_name"])[:256],
-        description=trim_body(rel.get("body")),
-        url=rel.get("html_url"),
-        color=discord.Color.blurple(),
-    )
-    embed.set_footer(text=rel["tag_name"])
-    return embed
+def build_release_embed(tag: str, body: str) -> discord.Embed:
+    return discord.Embed(title=tag, description=trim_body(body), color=discord.Color.blurple())
 
 
 class Releases(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.session: aiohttp.ClientSession | None = None
-        self._warned = False
 
     async def cog_load(self):
-        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         self.poll.start()
 
     async def cog_unload(self):
         self.poll.cancel()
-        if self.session:
-            await self.session.close()
 
-    @tasks.loop(minutes=10)
+    @tasks.loop(seconds=30)
     async def poll(self):
         try:
             await self.check()
         except Exception:
-            log.exception("Release check failed")
+            log.exception("Release inbox check failed")
 
     @poll.before_loop
     async def _before_poll(self):
         await self.bot.wait_until_ready()
 
-    async def fetch_releases(self) -> list[dict] | None:
-        headers = {
-            "Authorization": f"Bearer {config.GITHUB_TOKEN}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "consoomer-bot",
-        }
-        url = f"https://api.github.com/repos/{config.GITHUB_REPO}/releases?per_page=30"
-        async with self.session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                log.warning("GitHub releases request returned HTTP %s", resp.status)
-                return None
-            return await resp.json()
-
     async def check(self):
-        if not config.GITHUB_TOKEN:
-            if not self._warned:
-                log.warning("GITHUB_TOKEN is not set; release announcements are disabled")
-                self._warned = True
+        inbox = config.RELEASE_INBOX
+        if not inbox.is_dir():
             return
-        releases = await self.fetch_releases()
-        if releases is None:
-            return
-        last = config.get_state("last_release_id")
-        to_post, newest = plan_releases(releases, last, config.ANNOUNCE_PRERELEASES)
-        if last is None:
-            config.set_state(last_release_id=newest)
-            log.info("First release check: recorded release id %s without posting", newest)
-            return
-        for rel in to_post:
+        for path in pending_files(inbox):
+            tag = tag_of(path)
+            if tag is None:
+                log.warning("Ignoring %s: file name is not a release tag", path.name)
+                continue
+            body = path.read_text(encoding="utf-8", errors="replace").strip()
+            if not body:
+                log.warning("Release file %s is empty; archiving without posting", path.name)
+                archive(path)
+                continue
             channel = self.bot.get_channel(config.ANNOUNCEMENTS_CHANNEL_ID)
             if channel is None:
                 log.warning("Announcements channel is not set up; run /setup")
                 return
-            await self.announce(channel, rel)
-        if newest > last:  # also skips past prereleases and drafts that were not announced
-            config.set_state(last_release_id=newest)
+            await channel.send(embed=build_release_embed(tag, body))
+            archive(path)  # before the steps below, so a failure there can never repost
+            await self.apply_refs(channel, tag, body)
 
-    async def announce(self, channel: discord.TextChannel, rel: dict):
-        await channel.send(embed=build_release_embed(rel))
-        config.set_state(last_release_id=rel["id"])  # never re-post, even if the steps below fail
-        version = rel["tag_name"]
-        s_ids, b_ids = extract_refs(rel.get("body"))
+    async def apply_refs(self, channel: discord.TextChannel, tag: str, body: str):
+        s_ids, b_ids = extract_refs(body)
         shipped, fixed = [], []
         try:
             sugg = self.bot.get_channel(config.SUGGESTIONS_CHANNEL_ID)
             if s_ids and sugg:
-                shipped = await suggestions.ship_by_ids(sugg, self.bot.user.id, s_ids, version)
+                shipped = await suggestions.ship_by_ids(sugg, self.bot.user.id, s_ids, tag)
             if b_ids:
-                fixed = await bugs.fix_bugs(self.bot, b_ids, version)
+                fixed = await bugs.fix_bugs(self.bot, b_ids, tag)
         except Exception:
-            log.exception("Could not apply release %s to suggestions/bugs", version)
-        summary = format_summary(version, shipped, fixed)
+            log.exception("Could not apply release %s to suggestions/bugs", tag)
+        summary = format_summary(tag, shipped, fixed)
         if summary:
             await channel.send(summary)
 

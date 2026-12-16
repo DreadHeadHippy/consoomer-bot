@@ -29,10 +29,8 @@ ANNOUNCEMENTS_CHANNEL_ID = int(os.getenv("ANNOUNCEMENTS_CHANNEL_ID") or _state.g
 ADMIN_ROLE_ID = int(os.getenv("ADMIN_ROLE_ID") or _state.get("ADMIN_ROLE_ID", 0))
 
 
-# Release announcements (all optional; polling is skipped when GITHUB_TOKEN is unset).
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
-GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip() or "DreadHeadHippy/Consoomer"
-ANNOUNCE_PRERELEASES = os.getenv("ANNOUNCE_PRERELEASES", "").strip() == "1"
+# Release notes are dropped here as <tag>.md by the release workflow (a bind-mounted folder).
+RELEASE_INBOX = Path(os.getenv("RELEASE_INBOX", "/app/inbox"))
 
 
 def get_state(key: str, default=None):
