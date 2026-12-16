@@ -1,0 +1,49 @@
+name: Deploy Consoomer-bot
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: consoomer-bot-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, unraid, build]
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Update and deploy on Unraid
+        run: |
+          docker run --rm \
+            -e GITHUB_TOKEN \
+            -v /mnt/user/appdata/consoomer-bot:/mnt/user/appdata/consoomer-bot \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            --entrypoint sh \
+            docker:latest \
+            -c '
+              set -eu
+              apk add --no-cache git
+
+              cd /mnt/user/appdata/consoomer-bot
+              [ "$(git branch --show-current)" = "main" ]
+
+              export GIT_TERMINAL_PROMPT=0
+              git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $(printf "x-access-token:%s" "$GITHUB_TOKEN" | base64 | tr -d "\\n")" \
+                fetch https://github.com/DreadHeadHippy/consoomer-bot.git main
+              git reset --hard FETCH_HEAD
+
+              docker compose -p consoomer-bot up -d --build
+
+              if [ "$(docker inspect -f "{{.State.Running}}" consoomer-bot 2>/dev/null || true)" != "true" ]; then
+                echo "Container consoomer-bot is not running."
+                docker compose -p consoomer-bot ps
+                docker logs --tail 100 consoomer-bot || true
+                exit 1
+              fi
+            '

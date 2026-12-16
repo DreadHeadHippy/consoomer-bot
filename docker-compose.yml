@@ -1,0 +1,15 @@
+services:
+  consoomer-bot:
+    build: .
+    container_name: consoomer-bot
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/discord.png"
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Holds the channel/role IDs saved by /setup across rebuilds
+      - consoomer_bot_data:/app/data
+
+volumes:
+  consoomer_bot_data:
