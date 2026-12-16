@@ -3,11 +3,16 @@
 State lives in the embed footer, so nothing is stored and buttons survive restarts
 (the view is persistent: timeout=None and fixed custom_ids, registered in setup_hook).
 """
+import logging
+import re
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from . import config
+
+log = logging.getLogger(__name__)
 
 UP, DOWN = "\N{WHITE HEAVY CHECK MARK}", "\N{CROSS MARK}"
 
@@ -17,6 +22,28 @@ STATUSES = {
     "no": ("Not planned", discord.Color.red(), True),
     "shipped": ("Shipped", discord.Color.blurple(), True),
 }
+
+
+SID_RE = re.compile(r"S-(\d+)")
+OPEN_STATUSES = ("Open", "Planned", "Maybe")
+
+
+def parse_footer(text: str) -> tuple[int | None, str]:
+    """Split "S-12 | Planned | 3 yes | 1 no" into (12, "Planned"). Legacy footers have no ID."""
+    parts = [p.strip() for p in (text or "").split("|")]
+    sid = None
+    if parts and (m := SID_RE.fullmatch(parts[0])):
+        sid = int(m.group(1))
+        parts = parts[1:]
+    return sid, (parts[0] if parts else "")
+
+
+def is_open(status: str) -> bool:
+    return status.startswith(OPEN_STATUSES)
+
+
+def is_final(status: str) -> bool:
+    return status.startswith(("Shipped", "Not planned"))
 
 
 def is_admin(member: discord.abc.User) -> bool:
@@ -38,15 +65,18 @@ def votes(message: discord.Message) -> tuple[int, int]:
     return up, down
 
 
-def build_embed(author: discord.abc.User, text: str, title: str | None = None) -> discord.Embed:
+def build_embed(author: discord.abc.User, text: str, title: str | None = None,
+                sid: int | None = None) -> discord.Embed:
     embed = discord.Embed(title=title, description=text, color=discord.Color.light_grey())
     embed.set_author(name=f"Suggested by {author.display_name}", icon_url=author.display_avatar.url)
-    embed.set_footer(text="Open | vote with the reactions below")
+    prefix = f"S-{sid} | " if sid else ""
+    embed.set_footer(text=f"{prefix}Open | vote with the reactions below")
     return embed
 
 
 async def post_suggestion(channel: discord.TextChannel, author, text: str, title: str | None = None):
-    msg = await channel.send(embed=build_embed(author, text, title), view=SuggestionView())
+    sid = config.next_id("suggestion")
+    msg = await channel.send(embed=build_embed(author, text, title, sid), view=SuggestionView())
     await msg.add_reaction(UP)
     await msg.add_reaction(DOWN)
     await msg.create_thread(
@@ -55,18 +85,60 @@ async def post_suggestion(channel: discord.TextChannel, author, text: str, title
     return msg
 
 
-async def set_status(interaction: discord.Interaction, key: str, version: str | None = None):
+async def _thread_of(msg: discord.Message):
+    """The discussion thread (same ID as its starter message), even if not cached."""
+    thread = msg.thread or (msg.guild.get_thread(msg.id) if msg.guild else None)
+    if thread is None and msg.guild:
+        try:
+            thread = await msg.guild.fetch_channel(msg.id)
+        except discord.HTTPException:
+            return None
+    return thread if isinstance(thread, discord.Thread) else None
+
+
+async def apply_status(msg: discord.Message, key: str, version: str | None = None):
+    """Set a suggestion's status from a message alone (used by buttons and release automation)."""
     label, color, lock = STATUSES[key]
-    msg = interaction.message
     up, down = votes(msg)
     embed = msg.embeds[0]
+    sid, _ = parse_footer(embed.footer.text or "")
     embed.color = color
     if key == "shipped" and version:
         label = f"Shipped in {version}"
-    embed.set_footer(text=f"{label} | {up} yes | {down} no")
+    prefix = f"S-{sid} | " if sid else ""
+    embed.set_footer(text=f"{prefix}{label} | {up} yes | {down} no")
     await msg.edit(embed=embed, view=None if lock else SuggestionView())
-    if lock and msg.thread:
-        await msg.thread.edit(locked=True)
+    if lock:
+        thread = await _thread_of(msg)
+        if thread:
+            await thread.edit(locked=True)
+
+
+async def set_status(interaction: discord.Interaction, key: str, version: str | None = None):
+    await apply_status(interaction.message, key, version)
+
+
+async def ship_by_ids(channel: discord.TextChannel, bot_id: int, ids, version: str, limit: int = 500) -> list[int]:
+    """Mark suggestions S-<id> as shipped in `version`; skips ones already shipped or declined."""
+    wanted = set(ids)
+    shipped = []
+    async for m in channel.history(limit=limit):
+        if not wanted:
+            break
+        if m.author.id != bot_id or not m.embeds:
+            continue
+        sid, status = parse_footer(m.embeds[0].footer.text or "")
+        if sid not in wanted:
+            continue
+        wanted.discard(sid)
+        if is_final(status):
+            continue
+        try:
+            await apply_status(m, "shipped", version)
+            shipped.append(sid)
+        except discord.HTTPException:
+            log.exception("Could not mark S-%s as shipped", sid)
+    return sorted(shipped)
 
 
 class ShippedModal(discord.ui.Modal, title="Mark as shipped"):
@@ -142,14 +214,15 @@ class Suggestions(commands.Cog):
         async for m in channel.history(limit=200):
             if m.author.id != self.bot.user.id or not m.embeds:
                 continue
-            if not (m.embeds[0].footer.text or "").startswith(("Open", "Planned", "Maybe")):
+            sid, status = parse_footer(m.embeds[0].footer.text or "")
+            if not is_open(status):
                 continue
             up, down = votes(m)
-            rows.append((up - down, m))
+            rows.append((up - down, sid, m))
         rows.sort(key=lambda r: r[0], reverse=True)
         lines = [
-            f"**{score:+}** [{(m.embeds[0].title or m.embeds[0].description)[:70]}]({m.jump_url})"
-            for score, m in rows[:10]
+            f"**{score:+}** {f'S-{sid} ' if sid else ''}[{(m.embeds[0].title or m.embeds[0].description)[:70]}]({m.jump_url})"
+            for score, sid, m in rows[:10]
         ]
         await interaction.response.send_message("\n".join(lines) or "No open suggestions.", ephemeral=True)
 
